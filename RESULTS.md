@@ -154,3 +154,116 @@ AnnualCrop → PermanentCrop (4), Pasture → HerbaceousVegetation (4), Highway 
 ```
 python -m scripts.train_cnn --lr 3e-4 1e-3                         # runs/resnet18_random_l2a12
 ```
+
+## 2026-12-02 · M1: frozen DINOv2-S + logistic regression (EuroSAT)
+
+**Main result: a linear classifier on frozen DINOv2 ViT-S/14 features reaches 96.1% test accuracy (macro-F1
+0.959) from RGB only. That is 1.5 points above XGBoost and 2.6 below ResNet-18, which both see 12 bands.**
+
+### Setup
+
+- **Input** (`dinov2_input` in `sat/normalize.py`). B04/B03/B02, reflectance 0-0.3 mapped to 0-1 (clipped), bicubic
+  resize 64 -> 224, ImageNet normalisation. Cluj patches should go through the same function.
+- **Features.** The CLS token only, 384 numbers per patch. DINOv2 is never trained. No augmentation. The code is
+  pinned to one commit of `facebookresearch/dinov2`. Extraction takes about 1 minute on the A100.
+- **Classifier** (`scripts/train_dinov2.py`). Standardised logistic regression. C was chosen on val macro-F1 from 8
+  values between 0.001 and 3. The best was C = 0.03, inside the range; test was scored once.
+
+### Test results
+
+| Model | Input | Test acc | Macro-F1 |
+|---|---|---|---|
+| B0 majority class | none | 0.111 | 0.020 |
+| B1 XGBoost | 82 spectral features (12 bands) | 0.946 | 0.943 |
+| **M1 DINOv2-S frozen + linear** | **RGB, 224 px** | **0.961** | **0.959** |
+| M2 ResNet-18, random init | 12 bands, 64x64 | 0.987 | 0.987 |
+
+Train accuracy is 0.984, val 0.966, test 0.961.
+
+Test F1 for each class, sorted by the difference to XGBoost:
+
+| Class | DINOv2 | XGBoost | ResNet-18 | DINOv2 - XGBoost |
+|---|---|---|---|---|
+| Highway | 0.936 | 0.822 | 0.981 | +0.113 |
+| Industrial | 0.979 | 0.946 | 0.989 | +0.033 |
+| AnnualCrop | 0.964 | 0.932 | 0.982 | +0.032 |
+| Residential | 0.982 | 0.969 | 0.996 | +0.014 |
+| Pasture | 0.935 | 0.923 | 0.980 | +0.012 |
+| PermanentCrop | 0.940 | 0.933 | 0.981 | +0.007 |
+| Forest | 0.994 | 0.990 | 0.996 | +0.004 |
+| SeaLake | 0.988 | 0.990 | 0.994 | -0.002 |
+| HerbaceousVegetation | 0.950 | 0.974 | 0.983 | -0.024 |
+| River | 0.926 | 0.953 | 0.984 | -0.027 |
+
+The most frequent test errors (156 in total): River -> Highway (17), PermanentCrop -> HerbaceousVegetation (14),
+Highway -> River (12), AnnualCrop -> PermanentCrop (10), HerbaceousVegetation -> Pasture (8).
+
+### Conclusions
+
+1. **DINOv2 beats XGBoost mainly on Highway**, the class B1 predicted would need spatial layout.
+2. **It is worse than XGBoost on River and HerbaceousVegetation.** River and Highway are now confused with each other
+   (29 of 156 errors). A plausible reason is that both are long thin shapes and RGB lacks the infrared bands that
+   separate water from asphalt. This has not been tested.
+3. **ResNet-18 is still the best model on EuroSAT.** The comparison mixes three differences (bands, training on
+   EuroSAT, resolution), so it does not say which one matters.
+4. **To test in Phase 4:** whether DINOv2 loses less than the 12-band models on Cluj.
+
+### Caveats
+
+- Single split, single seed, and the same optimistic random split as B1 and M2. The standard error of accuracy is
+  about +-0.3 points.
+- CLS + mean-patch features (768), listed as an option in PLAN.md, were not tried: we chose CLS only.
+
+### Reproduce
+
+```
+python -m scripts.train_dinov2                                     # runs/dinov2_s_linear
+```
+
+## 2026-12-02 · Built-up vs everything else (EuroSAT test, all models)
+
+**Main result: ResNet-18 misses 10 of 1,200 built-up patches with 2 false alarms among the 2,850 others; DINOv2 misses
+26 with 24 false alarms; XGBoost misses 51 with 34.**
+
+Built-up = Highway, Industrial or Residential. Confusing these three with each other is not an error here. The scores
+come from the saved test predictions; no model was retrained and no class weights were used.
+
+### Using the predicted class
+
+| Model | Recall | Precision | Missed | False alarms | Missed: Highway / Industrial / Residential | False alarms that are River |
+|---|---|---|---|---|---|---|
+| XGBoost, 20 index features | 0.937 | 0.941 | 76 | 70 | 67 / 1 / 8 | 9 |
+| XGBoost, all features | 0.958 | 0.971 | 51 | 34 | 49 / 0 / 2 | 10 |
+| DINOv2-S frozen + linear | 0.978 | 0.980 | 26 | 24 | 21 / 2 / 3 | 21 |
+| ResNet-18 | 0.992 | 0.998 | 10 | 2 | 7 / 3 / 0 | 1 |
+
+### Using P(built-up) = P(Highway) + P(Industrial) + P(Residential)
+
+Each cell is missed / false alarms when a patch is flagged above the threshold.
+
+| Model | > 0.2 | > 0.3 | > 0.5 | > 0.7 |
+|---|---|---|---|---|
+| XGBoost, 20 index features | 41 / 152 | 50 / 110 | 75 / 67 | 121 / 38 |
+| XGBoost, all features | 25 / 69 | 35 / 54 | 51 / 31 | 69 / 19 |
+| DINOv2-S frozen + linear | 10 / 55 | 15 / 38 | 26 / 25 | 48 / 14 |
+| ResNet-18 | 7 / 5 | 7 / 4 | 11 / 2 | 14 / 1 |
+
+### Conclusions
+
+1. **Most misses are Highway, for every model.** Industrial and Residential are
+   rarely missed. For DINOv2, most false alarms are rivers.
+2. **The threshold trades misses for false alarms without retraining**, so class weights are not needed for that.
+3. **These thresholds are not chosen here.** This is the test split, and Cluj will behave differently. Choose them on
+   hand-checked Cluj patches, separate from the ones used for the final precision.
+
+### Caveats
+
+- This measures land cover on one date, not change. EuroSAT patches are also mostly one class, while new building in
+  Cluj may fill only a corner of a 640 m patch.
+- Same single, optimistic random split as above. ResNet-18's counts are small, so they are uncertain.
+
+### Reproduce
+
+```
+python -m scripts.eval_built_up                                    # runs/<name>/built_up_test.json
+```
