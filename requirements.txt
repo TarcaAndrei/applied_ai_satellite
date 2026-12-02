@@ -9,3 +9,12 @@ matplotlib
 pytest
 xgboost
 scikit-learn
+# Cluj imagery (Phase 3): STAC search, COG reading, compositing, patch grid
+rasterio
+pystac-client
+stackstac
+xarray
+dask
+geopandas
+pyarrow
+requests
