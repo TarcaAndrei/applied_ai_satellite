@@ -267,3 +267,109 @@ Each cell is missed / false alarms when a patch is flagged above the threshold.
 ```
 python -m scripts.eval_built_up                                    # runs/<name>/built_up_test.json
 ```
+
+## 2026-12-02 · First look at Cluj: M1 and M2 on whole Cluj-Napoca images
+
+**Main result: on real Cluj imagery the ranking flips. DINOv2 + logistic regression (M1, RGB only) gives a
+plausible map. ResNet-18 (M2, 12 bands, 98.7% on EuroSAT) does not work at all: it labels 99.4% of patches
+AnnualCrop, with about 99% confidence.** No labels yet, so this is a qualitative check, not a score.
+
+### Setup
+
+- **Images** (`scripts/download_years.sh` → `scripts/snapshot.py`): a 19.84 km square centred on Cluj-Napoca
+  (46.77 N, 23.59 E), one clear summer Sentinel-2 L2A day per year: 2018-08-10, 2019-07-01, 2020-08-31,
+  2021-08-01, 2023-08-14, 2024-07-31, 2025-08-28, 2026-07-31 (no 2022). Each is 1984 × 1984 px, 12 bands, ≥99.6%
+  clear. The square is aligned to the 640 m grid, so it cuts into exactly 31 × 31 = 961 patches of 64 × 64 px and
+  no pixels are dropped.
+- **Inference** (`scripts/predict_zone.py`, tiling in `sat/patches.py`). Each patch gets exactly the
+  preprocessing of its training run:
+  - M1: B04/B03/B02, reflectance / 0.3 clipped to [0, 1], bicubic to 224 px, ImageNet mean/std, DINOv2 CLS token,
+    then the saved scaler + logistic regression.
+  - M2: the 12 bands stored in the checkpoint, each standardised with the EuroSAT train-split mean/std.
+- **Check that the code is right:** fed through the same `predict_zone` code path, the EuroSAT test patches give
+  M2 98.72% accuracy, identical to the training run. The M2 failure below is therefore real, not a bug.
+
+### Patches per class
+
+| Class | M1 2018 | M1 2025 | M1 range, 8 years | M2, 8 years |
+|---|---|---|---|---|
+| AnnualCrop | 52 | 55 | 42–58 | **950–956** |
+| Forest | 136 | 167 | 125–167 | 0 |
+| HerbaceousVegetation | 38 | 37 | 33–70 | 0 |
+| Highway | 226 | 225 | 207–254 | 0 |
+| Industrial | 34 | 41 | 34–54 | 0–5 |
+| Pasture | 230 | 190 | 106–230 | 0 |
+| PermanentCrop | 67 | 51 | 51–106 | 0 |
+| Residential | 131 | 138 | 131–146 | 0 |
+| River | 34 | 55 | 27–55 | 2–9 |
+| SeaLake | 13 | 2 | 2–22 | 1–2 |
+
+| | M1 DINOv2 | M2 ResNet-18 |
+|---|---|---|
+| Mean confidence (max probability) | 0.74–0.76 | 0.98–0.995 |
+| Same class as the year before | 66–70% of patches | 99.2–99.6% |
+
+### Conclusions
+
+1. **M1 roughly works.** On the overlays, the city centre is Residential, Industrial follows the Someș corridor
+   and the airport, the hills to the south are Forest, and the farmland to the north-east is AnnualCrop and
+   Pasture. Residential is the most stable class (131–146 patches in every year) and is confident (median 0.93 in
+   2025), as are Forest (0.96) and Industrial (0.95). That is good news for the built-up change detection.
+2. **M1 overpredicts Highway on Cluj: about 23% of all patches (207–254).** The overlays show it on mixed rural
+   patches (villages, field edges, roads through farmland), not only on real roads. River is also predicted where
+   there is no river (27–55 patches, median confidence 0.53). As PLAN.md expected, these thin classes do not
+   transfer to a real 640 m grid where most cells are mixed.
+3. **M1 is too unstable year to year for change detection as it is.** About 30–34% of patches change class
+   between consecutive years, and only 66% keep the same class from 2018 to 2025. Real change in that time is far
+   smaller. Most of the flips are among the vegetation classes (Pasture 106–230, PermanentCrop 51–106,
+   HerbaceousVegetation 33–70), which also depend on the day of the season. Change detection should use
+   P(built-up) and the thresholds planned in Phase 5, not the argmax class.
+4. **M2 collapses completely, and is confidently wrong.** In every year 950–956 of 961 patches are AnnualCrop,
+   with ~99% confidence. Its year-to-year "stability" (99.5%) means only that it outputs the same class
+   everywhere. Its 4-point EuroSAT advantage over M1 (98.7% vs 96.1%) does not transfer at all.
+5. **Cause: EuroSAT is L1C (top of atmosphere), Cluj is L2A (surface reflectance).** The CNN takes standardised
+   absolute values in all 12 bands, and several Cluj bands lie far outside the EuroSAT distribution (mean of the
+   2025 image in EuroSAT train-split standard deviations):
+
+   | Band | EuroSAT mean | Cluj mean | z |
+   |---|---|---|---|
+   | B09 (water vapour) | 730 | 3209 | **+6.2** |
+   | B01 (aerosol) | 1354 | 329 | **−4.2** |
+   | B02 (blue) | 1118 | 378 | −2.2 |
+   | B03 (green) | 1043 | 632 | −1.0 |
+   | B04 (red) | 948 | 540 | −0.7 |
+   | NIR/SWIR bands | | | −0.1 to +0.7 |
+
+   No single band explains it. Replacing B09 with its EuroSAT mean gives AnnualCrop 507 / SeaLake 281.
+   Replacing B01 and B09 gives SeaLake 565. Replacing B01, B02 and B09 gives HerbaceousVegetation 835. The
+   network depends on the joint absolute levels. M1 is hurt much less because it sees only RGB through a fixed
+   brightness ceiling, and a pretrained model like DINOv2 is fairly robust to the changes in brightness and
+   colour that remain.
+6. **For the report:** the best benchmark model is the worst one at home. The models that use more of the
+   spectrum are the most exposed to the L1C → L2A shift, which is the same prediction made for B1 (conclusion 3
+   there). B1 has not been run on Cluj yet.
+
+### Caveats
+
+- No ground truth yet. The statements about M1 come from looking at the overlays, not from a score. The
+  WorldCover comparison (Phase 4) and the hand-labelled gold set will turn them into numbers.
+- One 20 km square around the city, not the county. It is much more urban than Cluj county overall.
+- One date per year, on different days of the summer (1 July to 31 August), so part of M1's year-to-year
+  flipping is crop phenology, not model noise.
+
+### Possible fixes for M2 (not done)
+
+- Feed it L1C: download the same days from Earth Search's `sentinel-2-l1c` collection, which matches EuroSAT.
+- Retrain on bands that transfer better (e.g. drop B01/B09, or use only indices and per-patch standardisation),
+  or on data whose processing level matches Cluj.
+
+### Reproduce
+
+```
+bash scripts/download_years.sh       # with YEARS="2018 2019 2020 2021 2023 2024 2025 2026" -> dataset/zones/cluj_city/
+python -m scripts.predict_zone --zone cluj_city                               # M1 -> runs/dinov2_s_linear/zones/cluj_city/
+python -m scripts.predict_zone --zone cluj_city --run resnet18_random_l2a12   # M2 -> runs/resnet18_random_l2a12/zones/cluj_city/
+```
+
+Each run writes `<date>_overlay.png` (RGB | RGB + class colours on the patch grid, with legend) and `<date>_pred.csv`
+(one row per patch: grid position, valid fraction, predicted class, confidence, all 10 probabilities).
