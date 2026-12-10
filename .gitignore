@@ -226,3 +226,6 @@ __marimo__/
 dataset/
 runs/
 figures/
+# Model weights (copied in by hand, not versioned)
+weights/
+.gradio
