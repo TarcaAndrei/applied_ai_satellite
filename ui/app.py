@@ -4,7 +4,7 @@
     python -m ui.app --share          # also a temporary public gradio.live link
     python -m ui.app --port 8080
 
-Pick a model (DINOv2 linear head, ResNet-18 or XGBoost; weights from weights/), upload a 12-band L2A
+Pick a model (DINOv2 linear head, ResNet-18, XGBoost on 82 or on 20 features; weights from weights/), upload a 12-band L2A
 GeoTIFF from scripts.snapshot (or a 13-band EuroSAT patch), or pick one already in
 dataset/<zone>/images/. Click a patch on the map to see its class probabilities.
 """
@@ -113,7 +113,7 @@ def build() -> gr.Blocks:
                     f"Device: `{inf.default_device()}`.")
         if not models:
             gr.Markdown(f"**No weights found in `{inf.WEIGHTS_DIR}`.** Put the `.joblib` (DINOv2), "
-                        "`.pt` (ResNet) and/or `*xgb*.json` (XGBoost) file there and restart.")
+                        "`.pt` (ResNet) and/or `*xgb*.json` (XGBoost, 82 or 20 features) file there and restart.")
         pred_state = gr.State(None)
         with gr.Row():
             with gr.Column(scale=1):

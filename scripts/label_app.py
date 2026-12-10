@@ -17,6 +17,9 @@ Zone layout (dataset/<zone>/, see scripts.predict_zone):
         its row at once, with source = "human". Only rows with source == "human" were checked by a
         person: score models only on those, or the score is partly the model against itself.
         Clearing a label puts the model's prediction back (source = the run again).
+        The "copy labels from previous date" button copies all labels of the previous date onto this
+        one, with source = "copy:<previous date>": a starting point, still unchecked for this date.
+    ground_truth/backups/             the file as it was before each copy
     ground_truth/edits_log.csv        every change, never rewritten:
         ts, labeller, date, row, col, label, previous, previous_source, mode, guess_run, guess,
         guess_shown, note
@@ -299,7 +302,8 @@ def truth(zone: str, date: str) -> dict:
     """Current ground truth, row-major: label, whether a person set it, and who."""
     check(zone, date)
     df = read_gt(zone, date)
-    return {"label": df.label.tolist(), "human": (df.source == HUMAN).tolist(), "labeller": df.labeller.tolist()}
+    return {"label": df.label.tolist(), "human": (df.source == HUMAN).tolist(), "labeller": df.labeller.tolist(),
+            "source": df.source.tolist()}
 
 
 @app.post("/api/claim")
@@ -357,19 +361,80 @@ def set_label(x: LabelIn) -> dict:
             gt.loc[i, cols_] = model_labels(x.zone, x.date).loc[i, cols_].tolist()
         _write_atomic(gt, gt_dir(x.zone) / f"{x.date}.csv")
 
-        log = gt_dir(x.zone) / "edits_log.csv"
-        new = not log.exists()
-        with open(log, "a", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=LOG_FIELDS)
-            if new:
-                w.writeheader()
-            _share(log)
-            w.writerow({"ts": ts, "labeller": labeller, "date": x.date, "row": x.row, "col": x.col,
-                        "label": x.label, "previous": before[0], "previous_source": before[1], "mode": x.mode,
-                        "guess_run": x.guess_run, "guess": x.guess, "guess_shown": x.guess_shown,
-                        "note": x.note.replace("\n", " ")})
+        _append_log(x.zone, [{
+            "ts": ts, "labeller": labeller, "date": x.date, "row": x.row, "col": x.col,
+            "label": x.label, "previous": before[0], "previous_source": before[1], "mode": x.mode,
+            "guess_run": x.guess_run, "guess": x.guess, "guess_shown": x.guess_shown,
+            "note": x.note.replace("\n", " ")}])
     r = gt.loc[i]
     return {"label": r.label, "human": r.source == HUMAN, "labeller": r.labeller}
+
+
+def _append_log(zone: str, rows: list[dict]) -> None:
+    log = gt_dir(zone) / "edits_log.csv"
+    new = not log.exists()
+    with open(log, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=LOG_FIELDS, restval="")
+        if new:
+            w.writeheader()
+        _share(log)
+        w.writerows(rows)
+
+
+def previous_date(zone: str, date: str) -> str | None:
+    ds = dates(zone)
+    i = ds.index(date)
+    return ds[i - 1] if i > 0 else None
+
+
+class CopyIn(BaseModel):
+    zone: str
+    date: str
+    labeller: str
+    session: str
+
+
+@app.post("/api/copy_previous")
+def copy_previous(x: CopyIn) -> dict:
+    """Copy all labels of the previous date (every patch) onto this date.
+
+    The copies get source "copy:<previous date>": they are a starting point, not checked for this
+    image (the land may have changed), so they count as unchecked until someone confirms them.
+    The file as it was is saved to ground_truth/backups/ first.
+    """
+    check(x.zone, x.date)
+    labeller = x.labeller.strip()
+    prev = previous_date(x.zone, x.date)
+    if prev is None:
+        raise HTTPException(400, f"{x.date} is the first date; there is nothing before it")
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with gt_lock(x.zone):
+        claims = _read_claims_unlocked(x.zone)
+        if not _holds(claims, x.date, labeller, x.session):
+            raise HTTPException(409, f"{claims[x.date]['labeller']} is labelling {x.date} now; nothing was copied")
+        _write_claims_unlocked(x.zone, claims)
+        src = _read_gt_unlocked(x.zone, prev)
+        gt = _read_gt_unlocked(x.zone, x.date)
+        take = np.ones(len(src), bool)
+        replaced_human = int(((gt.source == HUMAN).to_numpy() & take).sum())
+
+        backups = gt_dir(x.zone) / "backups"
+        backups.mkdir(exist_ok=True)
+        _share(backups, 0o777)
+        backup = backups / f"{x.date}_before_copy_{ts.replace(':', '')}.csv"
+        gt.to_csv(backup, index=False, columns=list(GT_FIELDS))
+        _share(backup)
+
+        log_rows = [{"ts": ts, "labeller": labeller, "date": x.date, "row": int(gt.row[i]), "col": int(gt.col[i]),
+                     "label": src.label[i], "previous": gt.label[i], "previous_source": gt.source[i],
+                     "mode": "copy", "note": f"copied from {prev} ({src.source[i]} {src.labeller[i]})".strip()}
+                    for i in np.flatnonzero(take)]
+        gt.loc[take, ["label", "labeller"]] = src.loc[take, ["label", "labeller"]].to_numpy()
+        gt.loc[take, "source"] = f"copy:{prev}"
+        gt.loc[take, "updated"] = ts
+        _write_atomic(gt, gt_dir(x.zone) / f"{x.date}.csv")
+        _append_log(x.zone, log_rows)
+    return {"previous": prev, "copied": int(take.sum()), "replaced_human": replaced_human, "backup": backup.name}
 
 
 @app.get("/api/overview/{zone}/{date}.jpg")

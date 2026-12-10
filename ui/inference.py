@@ -4,7 +4,9 @@ Same preprocessing as scripts.predict_zone, but the weights are read from weight
 runs/<run>/:
     weights/*.joblib   DINOv2-S linear head (scikit-learn pipeline from scripts.train_dinov2)
     weights/*.pt       ResNet-18 checkpoint from scripts.train_cnn
-    weights/*xgb*.json XGBoost on the 82 spectral features of sat.features (scripts.train_xgb, --features all)
+    weights/*xgb*.json XGBoost from scripts.train_xgb: one on the 82 features of sat.features (--features all)
+                       and/or one on the 20 spectral-index features (--features index); each file is
+                       matched to its option by the number of features it expects
 The ResNet also needs the per-band EuroSAT train mean/std it was trained with,
 eurosat_ms_band_stats_seed42.json, looked up in weights/ and then splits/.
 """
@@ -30,6 +32,7 @@ from sat.normalize import dinov2_input
 from sat.patches import tile, valid_fraction
 from scripts.predict_zone import CLASS_COLORS, NO_DATA_COLOR
 from scripts.train_dinov2 import N_FEATURES, load_dinov2
+from scripts.train_xgb import select as select_features
 
 WEIGHTS_DIR = REPO_ROOT / "weights"
 BAND_STATS_NAME = stats_path().name  # eurosat_ms_band_stats_seed42.json
@@ -37,18 +40,46 @@ BAND_STATS_NAME = stats_path().name  # eurosat_ms_band_stats_seed42.json
 DINO = "DINOv2-S + linear head (RGB)"
 RESNET = "ResNet-18 (12 bands)"
 XGB = "XGBoost (82 spectral features)"
-MODEL_FILES = {DINO: "*.joblib", RESNET: "*.pt", XGB: "*xgb*.json"}
+XGB_INDEX = "XGBoost (20 spectral-index features)"
+MODEL_FILES = {DINO: "*.joblib", RESNET: "*.pt", XGB: "*xgb*.json", XGB_INDEX: "*xgb*.json"}
+# XGBoost option -> feature group of scripts.train_xgb.select
+XGB_FEATURE_SETS = {XGB: "all", XGB_INDEX: "index"}
+
+
+def xgb_feature_columns(model: str) -> list[int]:
+    """Columns of sat.features.feature_names() that the XGBoost option uses."""
+    return select_features(feature_names(), XGB_FEATURE_SETS[model])
+
+
+_N_FEATURES_CACHE: dict[Path, int] = {}
+
+
+def _xgb_num_features(path: Path) -> int:
+    if path not in _N_FEATURES_CACHE:
+        booster = xgb.Booster()
+        booster.load_model(path)
+        _N_FEATURES_CACHE[path] = booster.num_features()
+    return _N_FEATURES_CACHE[path]
+
+
+def _candidate_files(model: str) -> list[Path]:
+    files = sorted(WEIGHTS_DIR.glob(MODEL_FILES[model]))
+    if model in XGB_FEATURE_SETS:  # several XGBoost files share the pattern: match on feature count
+        n = len(xgb_feature_columns(model))
+        files = [f for f in files if _xgb_num_features(f) == n]
+    return files
 
 
 def weight_file(model: str) -> Path:
-    files = sorted(WEIGHTS_DIR.glob(MODEL_FILES[model]))
+    files = _candidate_files(model)
     if not files:
-        raise FileNotFoundError(f"no {MODEL_FILES[model]} file in {WEIGHTS_DIR} for {model}")
+        extra = f" expecting {len(xgb_feature_columns(model))} features" if model in XGB_FEATURE_SETS else ""
+        raise FileNotFoundError(f"no {MODEL_FILES[model]} file{extra} in {WEIGHTS_DIR} for {model}")
     return files[0]
 
 
 def available_models() -> list[str]:
-    return [m for m in MODEL_FILES if any(WEIGHTS_DIR.glob(MODEL_FILES[m]))]
+    return [m for m in MODEL_FILES if _candidate_files(m)]
 
 
 def default_device() -> str:
@@ -119,24 +150,28 @@ class ResNet:
 
 
 class XGBoost:
-    """XGBoost from scripts.train_xgb on all 82 features of sat.features (12 L2A bands, raw reflectance)."""
+    """XGBoost from scripts.train_xgb on features of sat.features (12 L2A bands, raw reflectance).
 
-    def __init__(self, path: Path, device: str) -> None:
+    `model` picks the feature set: XGB = all 82 features, XGB_INDEX = the 20 spectral-index features
+    (NDVI, NDWI, MNDWI, NDBI, NDRE x mean, std, p10, p90).
+    """
+
+    def __init__(self, path: Path, device: str, model: str = XGB) -> None:
+        self.cols = xgb_feature_columns(model)
         self.clf = xgb.XGBClassifier()
         self.clf.load_model(path)
         n = self.clf.get_booster().num_features()
-        if n != len(feature_names()):
-            raise ValueError(f"{path.name} expects {n} features; only the 'all' feature set "
-                             f"({len(feature_names())} features) is supported")
+        if n != len(self.cols):
+            raise ValueError(f"{path.name} expects {n} features; {model} uses {len(self.cols)}")
         if self.clf.n_classes_ != len(CLASSES):
             raise ValueError(f"{path.name} has {self.clf.n_classes_} classes, expected {len(CLASSES)}")
         self.clf.set_params(device=device)
-        self.label = XGB
+        self.label = model
 
     def predict_proba(self, patches: np.ndarray, batch_size: int = 1000) -> np.ndarray:
         X = np.concatenate([patch_features(patches[i:i + batch_size], source_bands=L2A_BANDS)
                             for i in range(0, len(patches), batch_size)])
-        return self.clf.predict_proba(X)
+        return self.clf.predict_proba(X[:, self.cols])
 
 
 _LOADED: dict[tuple[str, str], object] = {}
@@ -147,8 +182,11 @@ def get_model(model: str, device: str | None = None):
     device = device or default_device()
     key = (model, device)
     if key not in _LOADED:
-        cls = {DINO: DinoLinear, RESNET: ResNet, XGB: XGBoost}[model]
-        _LOADED[key] = cls(weight_file(model), device)
+        if model in XGB_FEATURE_SETS:
+            _LOADED[key] = XGBoost(weight_file(model), device, model)
+        else:
+            cls = {DINO: DinoLinear, RESNET: ResNet}[model]
+            _LOADED[key] = cls(weight_file(model), device)
     return _LOADED[key]
 
 
