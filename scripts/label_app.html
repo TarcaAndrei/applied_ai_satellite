@@ -22,7 +22,7 @@
   .patches { display:flex; gap:12px; }
   .pv { position:relative; width:min(420px, calc((100vw - 660px) / 2)); min-width:220px; aspect-ratio:1; background:#000; }
   .pv img { width:100%; height:100%; image-rendering:pixelated; }
-  .pv .outline { position:absolute; border:2px solid var(--acc); pointer-events:none; }
+  .pv .outline { position:absolute; border:4px solid #fff; box-shadow:0 0 0 1px #000, inset 0 0 0 1px #000; pointer-events:none; }
   .pv .cap { position:absolute; left:6px; top:4px; background:#000a; padding:1px 6px; border-radius:4px; }
   #classes { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:6px; margin-top:10px; }
   .cls { display:flex; align-items:center; gap:7px; text-align:left; padding:7px 8px; }
@@ -51,6 +51,7 @@
   <b>Ground truth</b>
   <span><label>labeller</label> <button id="who" title="change name"></button></span>
   <span><label>date</label> <select id="date"></select></span>
+  <button id="copyprev" title="copy all labels of the previous date onto this one">copy labels from previous date</button>
   <span><label>compare with</label> <select id="cmp"></select></span>
   <span><label>mode</label> <select id="mode">
     <option value="assisted">assisted</option>
@@ -241,7 +242,10 @@ function render() {
   $("pv2").style.display = S.cmp ? "" : "none";
   if (S.cmp) setPatch("p2", "o2", "c2", S.cmp, S.gtCmp);
   const pos = S.queue.indexOf(S.cur);
-  const who = isChecked ? `checked by ${S.gt.labeller[S.cur]}` : `not checked (label from ${S.meta.init_run})`;
+  const src = S.gt.source[S.cur] || "";
+  const who = isChecked ? `checked by ${S.gt.labeller[S.cur]}`
+    : src.startsWith("copy:") ? `not checked for this date (copied from ${src.slice(5)}${S.gt.labeller[S.cur] ? ", checked there by " + S.gt.labeller[S.cur] : ""})`
+    : `not checked (label from ${src})`;
   $("where").textContent = `row ${r}, col ${c} · ${who}` + (pos >= 0 ? ` · ${pos + 1} of ${S.queue.length} in this order` : "");
 
   let html = "<b>Model guesses</b>";
@@ -276,6 +280,7 @@ async function setLabel(label) {
   }
   S.owner = true; S.idle = false;
   S.gt.label[i] = x.label; S.gt.human[i] = x.human; S.gt.labeller[i] = x.labeller;
+  S.gt.source[i] = x.human ? "human" : S.meta.init_run;
   if (S.cmp === S.date) S.gtCmp = S.gt;
   $("note").value = "";
   if (!label) { status(`Reset row ${r}, col ${c} to the model's label (${x.label || "none"}).`); return render(); }
@@ -337,6 +342,25 @@ function newSession() {
   let id = sessionStorage.getItem("lab_session");  // kept across reloads of this tab, not shared with other tabs
   if (!id) { id = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)); sessionStorage.setItem("lab_session", id); }
   return id;
+}
+
+async function copyPrevious() {
+  const ds = S.meta.dates, prev = ds[ds.indexOf(S.date) - 1];
+  if (!prev) return status(`${S.date} is the first date; there is nothing before it.`, true);
+  if (S.owner === false) return status(`${S.holder ? S.holder.labeller : "Someone"} is labelling ${S.date}; you can only look.`, true);
+  const n = S.gt.label.length;
+  const lost = S.gt.human.filter(Boolean).length;
+  let msg = `Copy all ${n} labels of ${prev} onto ${S.date}?\n\n` +
+            `They will show as not yet checked for ${S.date}: press Enter on each one that is still right, or fix it.`;
+  if (lost) msg += `\n\n${lost} patches already checked on ${S.date} will be replaced (a backup of the file is kept).`;
+  if (!confirm(msg)) return;
+  let x;
+  try {
+    x = await api("/api/copy_previous", post({ zone: S.meta.zone, date: S.date, labeller: S.labeller, session: S.session }));
+  } catch (e) { return status("Could not copy: " + e.message, true); }
+  S.gt = await truthOf(S.date);
+  status(`Copied ${x.copied} labels from ${x.previous}` + (x.replaced_human ? ` (replaced ${x.replaced_human} checked ones; backup ${x.backup})` : "") + ".");
+  render();
 }
 
 // ---- setup ------------------------------------------------------------------------------------
@@ -407,6 +431,7 @@ async function init() {
   $("next").onclick = () => go(1);
   $("ctx").onclick = () => { S.context = (S.context + 1) % 3; render(); };
   $("clear").onclick = () => setLabel("");
+  $("copyprev").onclick = async () => { await copyPrevious(); $("copyprev").blur(); };
   $("map").onclick = (e) => {
     const b = $("map").getBoundingClientRect();
     const c = Math.floor((e.clientX - b.left) / b.width * S.meta.cols);
