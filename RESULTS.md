@@ -373,3 +373,102 @@ python -m scripts.predict_zone --zone cluj_city --run resnet18_random_l2a12   # 
 
 Each run writes `<date>_overlay.png` (RGB | RGB + class colours on the patch grid, with legend) and `<date>_pred.csv`
 (one row per patch: grid position, valid fraction, predicted class, confidence, all 10 probabilities).
+
+## 2026-12-10 · Cluj 2018-08-10 scored against the ground truth, all models
+
+**Main result: on the whole 2018 Cluj image (961 patches), DINOv2 + logistic regression (M1) is right on 69.3% of
+patches, against 96.1% on EuroSAT. The three models that use all 12 bands or their absolute levels fall much
+further: XGBoost on indices 41.0%, XGBoost on all features 26.4%, ResNet-18 11.8%.** The ranking is the reverse of
+EuroSAT, as the first look at Cluj predicted. M1's number is flattered by how the labels were made (see Caveats).
+
+### Setup
+
+- **Image:** `dataset/cluj_images/images/2018-08-10.tif`, the 19.84 km square around Cluj-Napoca from the first
+  look above, cut into 31 × 31 = 961 patches of 64 × 64 px. All 961 have ≥ 50% valid pixels.
+- **Labels:** `dataset/cluj_images/ground_truth/2018-08-10.csv` from `scripts/label_app.py`, every patch scored
+  whatever its `source`. It started as a copy of M1's predictions; Dragos checked it in assisted mode (M1's guess on
+  screen) and saved 341 labels, 296 of which changed M1's guess. The other 620 rows are M1's prediction, unchanged.
+- **Labels per class:** Pasture 288, Residential 199, Forest 165, AnnualCrop 111, Highway 55, PermanentCrop 51,
+  HerbaceousVegetation 45, Industrial 33, River 12, SeaLake 2.
+- **Models:** the four saved runs, with the same preprocessing as `scripts/predict_zone.py` and the app
+  (`ui/inference.py`). M1 and M2 predictions match the saved `predict_zone` outputs for this date exactly.
+- **Metrics:** accuracy with a bootstrap 95% interval (2,000 resamples of patches), macro-F1 over the classes that
+  have labels, and accuracy after merging into 5 groups (crops, grass = Pasture + HerbaceousVegetation, forest,
+  built-up, water).
+
+### All 10 classes
+
+| Model | EuroSAT test acc | Cluj acc (95% CI) | Drop | Macro-F1 | 5-group acc |
+|---|---|---|---|---|---|
+| **M1 DINOv2-S frozen + linear (RGB)** | 0.961 | **0.693** [0.665, 0.724] | 26.9 | **0.590** | **0.773** |
+| XGBoost, 20 index features | 0.894 | 0.410 [0.378, 0.440] | 48.4 | 0.251 | 0.556 |
+| XGBoost, all 82 features | 0.946 | 0.264 [0.236, 0.294] | 68.2 | 0.207 | 0.517 |
+| M2 ResNet-18 (12 bands) | 0.987 | 0.118 [0.098, 0.139] | 87.0 | 0.040 | 0.173 |
+
+What each model predicts most (patches out of 961):
+
+| Model | Most predicted classes |
+|---|---|
+| M1 DINOv2 | Pasture 230, Highway 226, Forest 136, Residential 131 |
+| XGBoost, 20 indices | Pasture 581, Forest 130, HerbaceousVegetation 113, Highway 92 |
+| XGBoost, all features | HerbaceousVegetation 572, Pasture 152, Forest 131, Highway 75 |
+| M2 ResNet-18 | AnnualCrop 956 |
+
+### Residential, Industrial, Highway vs Other
+
+The 7 other classes are merged into Other (674 patches); Residential 199, Industrial 33, Highway 55. The 10-class
+prediction is mapped the same way. Predicting Other everywhere already gives 0.701 accuracy, so the F1 on the three
+built-up classes is the number to compare.
+
+| Model | Acc (95% CI) | Macro-F1, 3 built-up classes | Residential F1 | Industrial F1 | Highway F1 | Other F1 |
+|---|---|---|---|---|---|---|
+| **M1 DINOv2** | **0.789** [0.763, 0.814] | **0.633** | **0.770** | **0.746** | **0.384** | **0.887** |
+| XGBoost, 20 indices | 0.720 [0.690, 0.748] | 0.249 | 0.000 | 0.557 | 0.190 | 0.873 |
+| XGBoost, all features | 0.705 [0.675, 0.733] | 0.200 | 0.087 | 0.222 | 0.292 | 0.837 |
+| M2 ResNet-18 | 0.702 [0.672, 0.730] | 0.020 | 0.000 | 0.059 | 0.000 | 0.825 |
+
+Where the built-up labels go (rows = label, columns = prediction):
+
+| M1 DINOv2 | Residential | Industrial | Highway | Other |
+|---|---|---|---|---|
+| Residential (199) | 127 | 7 | 48 | 17 |
+| Industrial (33) | 3 | 25 | 5 | 0 |
+| Highway (55) | 0 | 0 | 54 | 1 |
+| Other (674) | 1 | 2 | 119 | 552 |
+
+### Conclusions
+
+1. **The EuroSAT ranking reverses on Cluj.** The best EuroSAT model (M2, 98.7%) is the worst at home (11.8%), and
+   the drop grows with how much a model relies on absolute reflectance in many bands. This is the L1C → L2A shift
+   from the first look above, now measured.
+2. **B1's prediction holds.** XGBoost on all 82 features loses 68 points; on the 20 index features (ratios, less
+   sensitive to absolute levels) it loses 48 and ends up ahead, the reverse of their EuroSAT order (0.946 vs 0.894).
+3. **For built-up detection only M1 is usable as it is.** It finds 127 of 199 Residential, 25 of 33 Industrial and
+   54 of 55 Highway patches. Its weakness is Highway: it predicts Highway on 119 Other and 48 Residential patches,
+   so Highway precision is 0.24. Merged into one built-up class, M1 has recall 0.94 and precision 0.69.
+4. **The XGBoost models see vegetation, not towns.** Both send most Residential patches to Other (162 and 133 of
+   199); the index model never predicts Residential. They keep some Industrial signal (F1 0.56 with indices).
+5. **Much of the 10-class error is in classes that are hard to separate at 640 m.** M1 goes from 0.693 to 0.773
+   when Pasture/HerbaceousVegetation and AnnualCrop/PermanentCrop are merged.
+
+### Caveats
+
+- **The labels favour M1.** 620 of the 961 labels are M1's own prediction, which nobody changed; M1 is right on all
+  of them by construction. The 341 patches that were saved by hand were mostly corrections of M1, so on those alone
+  M1 scores 0.135 (M2 0.202, XGBoost all 0.170, XGBoost indices 0.328). Neither number is M1's true accuracy. If
+  the 620 were looked at and accepted, the whole-image number is close to fair, apart from the bias of labelling
+  with M1's guess on screen. A random set labelled in blind mode would settle it.
+- The other three models are not favoured by the labels, so their numbers and their order are more reliable.
+- One date, one 20 km square around the city, one labeller.
+
+### Reproduce
+
+```
+tmux new -d -s eval_cluj "bash scripts/run_eval_cluj.sh --dates 2018-08-10"              # 10 classes
+tmux new -d -s eval_builtup "bash scripts/run_eval_cluj_builtup.sh --dates 2018-08-10"   # Residential/Industrial/Highway/Other
+```
+
+`scripts/eval_cluj.py` writes `dataset/cluj_images/eval/<date>/` (`summary.csv`, `metrics.json`, `confusion_<run>.csv`,
+`predictions.csv`); `scripts/eval_cluj_builtup.py` writes the same files to `.../<date>/builtup/`. Both score the
+whole image by default; `--human-only` keeps only patches saved by a person, and `--merge-proba` (built-up script)
+merges by summing the 7 other probabilities instead of mapping the predicted class.
