@@ -1,12 +1,17 @@
 """Run a trained EuroSAT model on whole Sentinel-2 images of a zone and draw the per-patch classes
 over the image.
 
-    python -m scripts.predict_zone --zone cluj_city                                # DINOv2 (default run)
-    python -m scripts.predict_zone --zone cluj_city --run resnet18_random_l2a12    # ResNet-18, 12 bands
-    python -m scripts.predict_zone --zone cluj_city --dates 2018-08-10 2025-08-28
-    python -m scripts.predict_zone --zone cluj_city --save-patches                 # also keep the patches
+    python -m scripts.predict_zone                                                   # cluj_images, DINOv2 (default run)
+    python -m scripts.predict_zone --zone cluj_images --run resnet18_random_l2a12    # ResNet-18, 12 bands
+    python -m scripts.predict_zone --dates 2018-08-10 2025-08-28
+    python -m scripts.predict_zone --save-patches                                    # also keep the patches
 
-Input: dataset/zones/<zone>/<date>.tif from scripts.snapshot (12 bands in sat.bands.L2A_BANDS
+A zone is a folder dataset/<zone>/ laid out as
+    images/          <date>.tif / .png from scripts.snapshot
+    <run>/           this script's output, one folder per model run
+    ground_truth/    hand labels, see scripts.label_app
+
+Input: dataset/<zone>/images/<date>.tif from scripts.snapshot (12 bands in sat.bands.L2A_BANDS
 order, DN = reflectance x 10000, 0 = no data).
 
 Each image is cut into the EuroSAT grid of 64 x 64 px (640 m) patches; leftover pixels on the
@@ -20,7 +25,7 @@ from what runs/<run>/ holds:
                   64 px as is, each band standardised with the EuroSAT train-split mean/std
                   (splits/eurosat_ms_band_stats_seed42.json, as EuroSATMS does), softmax of the logits.
 
-Output in runs/<run>/zones/<zone>/:
+Output in dataset/<zone>/<run>/:
     <date>_pred.csv         one row per patch: row, col, pixel offsets, valid fraction, pred, p_<class>
     <date>_overlay.png      RGB image | same image with class colours on the patch grid, and a legend
     <date>_patches.npy      (--save-patches) (N, 12, 64, 64) uint16, same row order as the CSV
@@ -50,7 +55,16 @@ from sat.normalize import dinov2_input  # noqa: E402
 from sat.patches import tile, valid_fraction  # noqa: E402
 from scripts.train_dinov2 import N_FEATURES, load_dinov2  # noqa: E402
 
-ZONES_DIR = REPO_ROOT / "dataset" / "zones"
+DATASET_DIR = REPO_ROOT / "dataset"
+
+
+def images_dir(zone: str) -> Path:
+    return DATASET_DIR / zone / "images"
+
+
+def run_dir(zone: str, run: str) -> Path:
+    """Where the predictions of model run `run` on `zone` go."""
+    return DATASET_DIR / zone / run
 
 # Land-cover colours: greens for vegetation, yellows/oranges for crops, blues for water, reds/greys
 # for built-up. Fixed per class so maps of different years and zones are comparable.
@@ -204,7 +218,7 @@ def predict_image(tif: Path, out_dir: Path, predictor, args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--zone", default="cluj_city", help="folder in dataset/zones/")
+    ap.add_argument("--zone", default="cluj_images", help="folder in dataset/ with the images in images/")
     ap.add_argument("--dates", nargs="*", default=None, help="image stems to run (default: all Sentinel-2 tifs)")
     ap.add_argument("--run", default="dinov2_s_linear", help="folder in runs/ with model.joblib (DINOv2) or best.pt (CNN)")
     ap.add_argument("--min-valid", type=float, default=0.5, help="patches with less valid data are shown as no data")
@@ -213,13 +227,13 @@ def main() -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
-    zone_dir = ZONES_DIR / args.zone
+    zone_dir = images_dir(args.zone)
     tifs = sorted(p for p in zone_dir.glob("*.tif") if not p.stem.startswith("landsat_"))
     if args.dates:
         tifs = [p for p in tifs if p.stem in args.dates]
     if not tifs:
         raise SystemExit(f"no Sentinel-2 tifs to run in {zone_dir}")
-    out_dir = REPO_ROOT / "runs" / args.run / "zones" / args.zone
+    out_dir = run_dir(args.zone, args.run)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     predictor = load_predictor(args.run, args.device)

@@ -19,7 +19,8 @@ Sources:
 Both are stored the same way: uint16, DN = surface reflectance x 10000 (offsets removed, as in
 EuroSAT and scripts.download_cluj), 0 = no data. The square is the same in every year and aligned
 to the 640 m patch grid (UTM 34N), so the years overlay pixel for pixel. Output in
-dataset/zones/<name>/ (default name from lat/lon/km):
+dataset/<name>/images/ (default name from lat/lon/km; the Cluj square is --name cluj_images), the
+layout scripts.predict_zone and scripts.label_app read:
     <date>.tif / <date>.png              Sentinel-2: all bands / RGB preview
     landsat_<date>.tif / .png            Landsat
     scenes.json                          which scene(s) were used per year and how clear the square was
@@ -49,7 +50,7 @@ from sat.eurosat import REPO_ROOT  # noqa: E402
 from scripts.download_cluj import (ASSET, BOA_OFFSET_DN, CLEAR_SCL, COLLECTION, CRS, GDAL_ENV,  # noqa: E402
                                    PATCH, RES, STAC_URL, read_window)
 
-ZONES_DIR = REPO_ROOT / "dataset" / "zones"
+DATASET_DIR = REPO_ROOT / "dataset"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -216,14 +217,14 @@ def main() -> None:
     ap.add_argument("--months", default="06-08", help="with --years: first-last month, e.g. 06-08")
     ap.add_argument("--max-cloud", type=float, default=60.0, help="skip scenes with more scene-wide cloud (%%)")
     ap.add_argument("--candidates", type=int, default=6, help="days checked per year for clouds in the square")
-    ap.add_argument("--name", help="output folder name under dataset/zones/")
+    ap.add_argument("--name", help="output folder name under dataset/ (images go in its images/)")
     args = ap.parse_args()
 
     src = SOURCES[args.source]
     bounds = square_bounds(args.lat, args.lon, args.km, src.res)
     n = int((bounds[2] - bounds[0]) / src.res)
     km = n * src.res / 1000
-    out_dir = ZONES_DIR / (args.name or f"{args.lat:.3f}_{args.lon:.3f}_{km:g}km")
+    out_dir = DATASET_DIR / (args.name or f"{args.lat:.3f}_{args.lon:.3f}_{km:g}km") / "images"
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"{src.name}: square {km:g} km = {n} x {n} px at {src.res} m, UTM 34N bounds {bounds}")
     print(f"output: {out_dir}")
