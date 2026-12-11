@@ -64,3 +64,28 @@ Only the models whose file is present appear in the app.
 
 Click a patch on the map to see its top-5 class probabilities. The per-patch CSV has the same
 columns as `scripts.predict_zone`.
+
+## Change tab: new built-up between two years
+
+Pick a "before" (older) and an "after" (newer) image of the **same zone**, e.g. two dates from
+`dataset/cluj_images/images/`. Both are classified with the chosen model; then, per patch
+(`ui/change.py`):
+
+- **P(built-up) = P(Industrial) + P(Residential).** Highway is left out: on Cluj it is mostly rural
+  patches crossed by a road, and it flips from year to year (`notebooks/02_cluj_showcase.ipynb`).
+- **New built-up** = P below the first slider before and above the second slider after (default 0.3 / 0.7).
+- **Noise estimate** = patches that went the other way (built-up before, not after). Buildings rarely
+  disappear, so this is a rough count of the false changes among the new ones. On Cluj (DINOv2, 0.3 / 0.7)
+  pairs one year apart give about 5 new and 3 reverse; 2018 -> 2026 gives 23 new and 3 reverse.
+
+Checks before classifying:
+
+- The two images must have the same size, CRS and transform (snapshots of one zone from
+  `scripts.snapshot` do); otherwise the app refuses, because patch (row, col) would not be the same place.
+- Dates are read from the file names (`YYYY-MM-DD`). A warning is shown if the images are more than 31
+  days apart in the season, if "before" is not older, or if a date can't be read.
+
+Output: both images with new built-up outlined in magenta and reverse flags in cyan, the new patches as
+before | after thumbnails (largest change first), a table, and a CSV of all patches. The thresholds can be
+changed after the run without classifying again. Click a patch (map or thumbnail) to see both images'
+top classes.

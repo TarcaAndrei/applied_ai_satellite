@@ -33,6 +33,7 @@ from sat.patches import tile, valid_fraction
 from scripts.predict_zone import CLASS_COLORS, NO_DATA_COLOR
 from scripts.train_dinov2 import N_FEATURES, load_dinov2
 from scripts.train_xgb import select as select_features
+from ui.change import Grid
 
 WEIGHTS_DIR = REPO_ROOT / "weights"
 BAND_STATS_NAME = stats_path().name  # eurosat_ms_band_stats_seed42.json
@@ -213,6 +214,14 @@ def read_l2a(path: str | Path) -> tuple[np.ndarray, list[str]]:
             return image, notes
     raise ValueError(f"Expected 12 Sentinel-2 L2A bands ({', '.join(L2A_BANDS)}) or 13 EuroSAT bands; "
                      f"the file has {image.shape[0]} bands named {names}. Landsat images are not supported.")
+
+
+def read_grid(path: str | Path) -> Grid:
+    """The pixel grid of a GeoTIFF (CRS, transform, size), to check that two images line up."""
+    with rasterio.open(path) as src:
+        crs = src.crs.to_string() if src.crs else None
+        transform = None if crs is None else tuple(src.transform)[:6]
+        return Grid(crs, transform, src.width, src.height)
 
 
 @dataclass
